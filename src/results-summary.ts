@@ -14,7 +14,7 @@ export function summarizeResults(
       ? [{ durationSeconds, taskCount }]
       : [],
   );
-  const excludedTimedCount = Math.floor(timed.length * 0.05);
+  const excludedTimedCount = Math.floor(timed.length * 0.1);
   const included = timed
     .sort((a, b) => b.durationSeconds - a.durationSeconds)
     .slice(excludedTimedCount);
