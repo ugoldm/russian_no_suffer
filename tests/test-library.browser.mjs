@@ -71,6 +71,10 @@ for (const t of state.tests) {
     { attemptId: draft.id, answers: filledAnswers(t) },
     actor,
   );
+  const saved = state.attempts.at(-1);
+  saved.startedAt = new Date(
+    Date.parse(saved.submittedAt) - 60_000,
+  ).toISOString();
 }
 const db = new DatabaseSync(databasePath);
 db.prepare("UPDATE app_state SET payload=? WHERE id=1").run(
@@ -271,6 +275,18 @@ try {
           `ОГЭ-${task}-${number}`,
         );
         assert.equal(await page.locator("tbody tr").count(), 1);
+        const timePerTask = page.locator(".results-summary-item").filter({
+          has: page.getByText("Среднее время на задание", { exact: true }),
+        });
+        assert.equal(
+          await timePerTask.locator("dd").textContent(),
+          `${Math.round(60 / demoTest.exercises.length)} сек`,
+        );
+        assert.ok(
+          await page.evaluate(
+            () => document.documentElement.scrollWidth <= innerWidth,
+          ),
+        );
         assert.ok(
           (await page.locator("tbody").textContent()).includes(
             `Проверка ОГЭ-${task}-${number}`,

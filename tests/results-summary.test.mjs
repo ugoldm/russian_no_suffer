@@ -12,7 +12,9 @@ test("result summary gives each work equal weight and rounds only the final mean
       count: 2,
       averagePercentage: 33,
       averageDurationSeconds: 126,
+      averageTaskDurationSeconds: null,
       timedCount: 2,
+      excludedTimedCount: 0,
     },
   );
 });
@@ -28,7 +30,9 @@ test("unknown duration is excluded from the mean while a recorded zero is includ
       count: 3,
       averagePercentage: 50,
       averageDurationSeconds: 60,
+      averageTaskDurationSeconds: null,
       timedCount: 2,
+      excludedTimedCount: 0,
     },
   );
   assert.equal(
@@ -43,6 +47,31 @@ test("an empty list has no average values", () => {
     count: 0,
     averagePercentage: null,
     averageDurationSeconds: null,
+    averageTaskDurationSeconds: null,
     timedCount: 0,
+    excludedTimedCount: 0,
+  });
+});
+
+test("trim the longest 5% of timed works and divide by tasks, including historical works", () => {
+  const normal = { correct: 5, total: 7, durationSeconds: 60, taskCount: 5 };
+  const long = { correct: 0, total: 7, durationSeconds: 3_600, taskCount: 5 };
+  const moreTasks = {
+    correct: 7,
+    total: 10,
+    durationSeconds: 132,
+    taskCount: 7,
+  };
+  const untimed = { ...normal, durationSeconds: null };
+  const works = [long, ...Array(17).fill(normal), moreTasks, untimed];
+  assert.equal(summarizeResults(works).excludedTimedCount, 0);
+  const summary = summarizeResults([...works, normal]);
+  assert.deepEqual(summary, {
+    count: 21,
+    averagePercentage: 68,
+    averageDurationSeconds: 64,
+    averageTaskDurationSeconds: 12,
+    timedCount: 20,
+    excludedTimedCount: 1,
   });
 });

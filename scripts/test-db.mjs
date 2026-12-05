@@ -1,4 +1,5 @@
 import { PGlite } from "@electric-sql/pglite";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import studentGroups from "../shared/student-groups.json" with { type: "json" };
@@ -1047,8 +1048,239 @@ try {
   await as(teacher, false);
   assert.deepEqual(await call("teacher_result", { attemptId: next.id }), timed);
   await db.exec("reset role");
+  const importSql = readFileSync(
+    "supabase/migrations/016_test_import.sql",
+    "utf8",
+  );
+  await db.exec(importSql);
+  const importKey = "a".repeat(64);
+  await db.query(
+    "insert into private.test_import_access values ($1, decode($2, 'hex'))",
+    [teacher, createHash("sha256").update(importKey).digest("hex")],
+  );
+  const importTest = async (
+    action,
+    test = null,
+    revision = null,
+    key = importKey,
+  ) =>
+    (
+      await db.query("select public.test_import($1,$2,$3::jsonb,$4) result", [
+        key,
+        action,
+        JSON.stringify(test),
+        revision,
+      ])
+    ).rows[0].result;
+  const firstVersion = {
+    ...groupedFixture(),
+    id: "agent-import-synthetic",
+    versionId: "agent-import-synthetic-v1",
+    title: "ОГЭ. Задания № 10–12. Синтетический импорт",
+  };
+  await as(student);
+  await assert.rejects(() => importTest("check"), /permission denied/);
+  await db.exec("reset role");
+  await db.exec("set role anon");
+  await assert.rejects(
+    () => importTest("draft", firstVersion, null, "b".repeat(64)),
+    /Доступ к импорту закрыт/,
+  );
+  await assert.rejects(
+    () => db.query("select * from private.attempts"),
+    /permission denied/,
+  );
+  await assert.rejects(
+    () => db.query("select * from private.test_import_access"),
+    /permission denied/,
+  );
+  assert.deepEqual(await importTest("check"), { ready: true });
+  await assert.rejects(
+    () => importTest("publish", firstVersion),
+    /черновик отсутствует/,
+  );
+  const incomplete = structuredClone(firstVersion);
+  delete incomplete.exercises[0].items[0].key;
+  const draftReceipt = await importTest("draft", incomplete);
+  assert.equal(draftReceipt.status, "draft");
+  assert.equal(draftReceipt.shareToken, undefined);
+  assert.deepEqual(await importTest("draft", incomplete), draftReceipt);
+  await assert.rejects(
+    () => importTest("publish", incomplete),
+    /должен быть ключ/,
+  );
+  await assert.rejects(
+    () => importTest("draft", firstVersion),
+    /актуальную ревизию/,
+  );
+  const reviewed = await importTest(
+    "draft",
+    firstVersion,
+    draftReceipt.revision,
+  );
+  assert.notEqual(reviewed.revision, draftReceipt.revision);
+  await assert.rejects(
+    () => importTest("draft", incomplete, draftReceipt.revision),
+    /актуальную ревизию/,
+  );
+  await assert.rejects(() => importTest("publish", incomplete), /отличается/);
+  const [draftVersion] = await importTest("versions", { id: firstVersion.id });
+  assert.equal(draftVersion.revision, reviewed.revision);
+  assert.equal(draftVersion.shareToken, undefined);
+  await db.exec("reset role");
+  const [storedDraft] = (
+    await db.query("select * from private.tests where version_id = $1", [
+      firstVersion.versionId,
+    ])
+  ).rows;
+  assert.equal(storedDraft.data.shareToken, undefined);
+  await as(student);
+  await assert.rejects(
+    () => call("get_test", { token: storedDraft.share_token }),
+    /Тест не найден/,
+  );
+  await assert.rejects(
+    () => call("start_attempt", { token: storedDraft.share_token }),
+    /Тест не найден/,
+  );
+  await db.exec("reset role");
+  await as(teacher, false);
+  assert.ok(
+    !(await call("teacher_overview")).tests.some(
+      (t) => t.id === firstVersion.id,
+    ),
+  );
+  assert.equal(
+    (
+      await call("teacher_preview", {
+        testId: firstVersion.id,
+        versionId: firstVersion.versionId,
+      })
+    ).status,
+    "draft",
+  );
+  await db.exec("reset role");
+  await db.exec("set role anon");
+  const published = await importTest("publish", firstVersion);
+  assert.equal(published.shareToken, storedDraft.share_token);
+  assert.deepEqual(await importTest("publish", firstVersion), published);
+  await assert.rejects(() => importTest("draft", incomplete), /неизменяема/);
+  const duplicate = {
+    ...firstVersion,
+    id: "duplicate",
+    versionId: "duplicate-v1",
+  };
+  await assert.rejects(() => importTest("draft", duplicate), /той же темы/);
+  await db.exec("reset role");
+  await as(student);
+  const publicV1 = await call("get_test", { token: published.shareToken });
+  assert.equal(publicV1.exercises[0].items[0].key, undefined);
+  const start = () =>
+    call("start_attempt", {
+      token: published.shareToken,
+      name: "Проверка старой ссылки",
+      groupDay: "monday",
+      groupTime: "18:30",
+    });
+  const savedWork = await start();
+  const inProgressWork = await start();
+  const oldAnswers = filledAnswers(firstVersion);
+  const oldResult = await call("submit_attempt", {
+    attemptId: savedWork.id,
+    answers: oldAnswers,
+  });
+  await db.exec("reset role");
+  await db.exec("set role anon");
+  const secondVersion = structuredClone(firstVersion);
+  secondVersion.version = 2;
+  secondVersion.versionId = "agent-import-synthetic-v2";
+  secondVersion.exercises[0].items[0].key = ["456"];
+  await importTest("draft", secondVersion);
+  await db.exec("reset role");
+  await as(teacher, false);
+  const catalogEntry = async () =>
+    (await call("teacher_overview")).tests.find(
+      (t) => t.id === firstVersion.id,
+    );
+  assert.equal((await catalogEntry()).versionId, firstVersion.versionId);
+  await db.exec("reset role");
+  await db.exec("set role anon");
+  const nextVersion = await importTest("publish", secondVersion);
+  assert.notEqual(nextVersion.shareToken, published.shareToken);
+  await db.exec("reset role");
+  await as(teacher, false);
+  assert.equal((await catalogEntry()).versionId, secondVersion.versionId);
+  assert.deepEqual(
+    await call("teacher_result", { attemptId: savedWork.id }),
+    oldResult,
+  );
+  await db.exec("reset role");
+  await as(student);
+  assert.deepEqual(
+    await call("get_test", { token: published.shareToken }),
+    publicV1,
+  );
+  assert.equal(
+    (await call("get_test", { token: nextVersion.shareToken })).versionId,
+    secondVersion.versionId,
+  );
+  assert.equal((await start()).versionId, firstVersion.versionId);
+  const oldWorkFinished = await call("submit_attempt", {
+    attemptId: inProgressWork.id,
+    answers: oldAnswers,
+  });
+  assert.equal(oldWorkFinished.versionId, firstVersion.versionId);
+  assert.deepEqual(oldWorkFinished.exercises, oldResult.exercises);
+  await db.exec("reset role");
+  await db.exec(importSql);
+  await db.exec("set role anon");
+  assert.deepEqual(await importTest("check"), { ready: true });
+  await db.exec("reset role");
+  const timingSql = readFileSync("supabase/migrations/017_active_attempt_time.sql", "utf8");
+  await db.exec(timingSql);
+  await db.exec(timingSql);
+  // Content import bundles may reapply the positional scoring functions.
+  await db.exec(readFileSync("supabase/migrations/015_positional_scoring.sql", "utf8"));
+  await db.exec("set role anon");
+  await assert.rejects(() => call("submit_timed_attempt"), /permission denied/);
+  await db.exec("reset role");
+  await as(student);
+  const legacy = await call("get_attempt", { attemptId: savedWork.id });
+  assert.deepEqual(legacy, { ...oldResult, taskCount: 15 });
+  const timedDraft = await start();
+  const timedArgs = { attemptId: timedDraft.id, answers: oldAnswers, activeSeconds: 20 };
+  await db.exec("reset role");
+  await db.query("update private.attempts set started_at=now()-interval '120 seconds' where id=$1", [timedDraft.id]);
+  await as(other);
+  await assert.rejects(() => call("submit_timed_attempt", timedArgs), /Попытка недоступна/);
+  await db.exec("reset role");
+  await as(student);
+  for (const activeSeconds of [null, "20", -1, 0.5]) {
+    await assert.rejects(() => call("submit_timed_attempt", { ...timedArgs, activeSeconds }), /Некорректное время/);
+  }
+  await assert.rejects(() => call("submit_timed_attempt", { ...timedArgs, answers: {} }), /Без ответа/);
+  assert.equal((await call("get_attempt", { attemptId: timedDraft.id })).status, "started");
+  const focused = await call("submit_timed_attempt", timedArgs);
+  assert.equal(focused.durationSeconds, 20);
+  assert.equal(focused.taskCount, 15);
+  assert.deepEqual(focused.exercises, legacy.exercises);
+  assert.deepEqual(await call("submit_timed_attempt", { ...timedArgs, activeSeconds: 90 }), focused);
+  assert.deepEqual(await call("get_attempt", { attemptId: timedDraft.id }), focused);
+  for (const activeSeconds of [0, 9007199254740991]) {
+    const draft = await start();
+    const completed = await call("submit_timed_attempt", { ...timedArgs, attemptId: draft.id, activeSeconds });
+    const elapsed = Math.floor((Date.parse(completed.submittedAt) - Date.parse(completed.startedAt)) / 1000);
+    assert.ok(completed.durationSeconds >= 0 && completed.durationSeconds <= elapsed);
+    if (activeSeconds === 0) assert.equal(completed.durationSeconds, 0);
+  }
+  await db.exec("reset role");
+  await as(teacher, false);
+  assert.deepEqual(await call("teacher_result", { attemptId: timedDraft.id }), focused);
+  const timingOverview = (await call("teacher_overview")).results;
+  assert.equal(timingOverview.find((r) => r.id === timedDraft.id).durationSeconds, 20);
+  assert.equal(timingOverview.find((r) => r.id === savedWork.id).durationSeconds, oldResult.durationSeconds);
   console.log(
-    "Supabase migration verified: grading, RLS boundary, roles, idempotency, direct links, legacy upgrade, immutable versions, reversible result hiding, unread acknowledgement, demo archive with preserved work.",
+    "Supabase migrations verified, including active attempt timing, draft import, publication, and access to old work.",
   );
 } finally {
   await db.close();

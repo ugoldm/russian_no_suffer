@@ -173,9 +173,17 @@ export function migrateState(state) {
   delete state.assignments;
   return state;
 }
+function elapsedSeconds(startedAt, submittedAt) {
+  if (!startedAt || !submittedAt) return null;
+  return Math.max(
+    0,
+    Math.floor((Date.parse(submittedAt) - Date.parse(startedAt)) / 1000),
+  );
+}
 function result(state, attempt) {
   const test = state.tests.find((t) => t.versionId === attempt.versionId);
-  const { teacherHidden, teacherSeen, ...savedAttempt } = attempt;
+  const { teacherHidden, teacherSeen, activeSeconds, ...savedAttempt } =
+    attempt;
   return {
     ...savedAttempt,
     group: attempt.group ?? null,
@@ -185,16 +193,12 @@ function result(state, attempt) {
     taskNumber: test.taskNumber,
     percentage: Math.round((attempt.correct / attempt.total) * 100),
     durationSeconds:
-      attempt.startedAt && attempt.submittedAt
-        ? Math.max(
-            0,
-            Math.floor(
-              (Date.parse(attempt.submittedAt) -
-                Date.parse(attempt.startedAt)) /
-                1000,
-            ),
-          )
-        : null,
+      activeSeconds ?? elapsedSeconds(attempt.startedAt, attempt.submittedAt),
+    taskCount: test.exercises.reduce(
+      (count, exercise) =>
+        count + (exercise.type === "group" ? exercise.items.length : 1),
+      0,
+    ),
     exercises: test.exercises.map((e) =>
       resultExercise(e, attempt.answers[e.id]),
     ),
@@ -341,9 +345,16 @@ export function execute(state, action, args, actor) {
             status: p.status,
           };
     }
-    case "submit_attempt": {
+    case "submit_attempt":
+    case "submit_timed_attempt": {
       const p = ownAttempt();
       if (p.status === "submitted") return result(state, p);
+      const { activeSeconds } = args;
+      if (
+        action === "submit_timed_attempt" &&
+        (!Number.isSafeInteger(activeSeconds) || activeSeconds < 0)
+      )
+        throw new AppError("Некорректное время прохождения.");
       if (
         !args.answers ||
         typeof args.answers !== "object" ||
@@ -375,6 +386,11 @@ export function execute(state, action, args, actor) {
       p.status = "submitted";
       p.teacherSeen = false;
       p.submittedAt = now;
+      if (action === "submit_timed_attempt")
+        p.activeSeconds = Math.min(
+          activeSeconds,
+          elapsedSeconds(p.startedAt, now) ?? 0,
+        );
       return result(state, p);
     }
     default:

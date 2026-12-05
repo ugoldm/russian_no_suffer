@@ -64,6 +64,7 @@ export interface Attempt {
   teacherHidden?: boolean;
   teacherUnread?: boolean;
   durationSeconds: number | null;
+  taskCount?: number;
   testTitle: string;
   exam: string;
   taskNumber: number;

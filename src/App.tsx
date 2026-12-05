@@ -37,6 +37,7 @@ import {
 } from "lucide-react";
 import { captchaKey, login, logout, mode, rpc, teacherOverview } from "./api";
 import type { Answer, Attempt, Draft, Exercise, Overview, Test } from "./types";
+import { attemptTimeKey, trackAttemptTime } from "./attempt-timing";
 import { summarizeResults } from "./results-summary";
 import { formatReviewAnswer } from "./review-answer";
 import { exerciseSections } from "./exercise-sections";
@@ -751,6 +752,20 @@ function Teacher() {
                     </p>
                   )}
                 </div>
+                <div className="results-summary-item">
+                  <dt>Среднее время на задание</dt>
+                  <dd>
+                    {summary.averageTaskDurationSeconds === null
+                      ? "—"
+                      : formatDuration(summary.averageTaskDurationSeconds)}
+                  </dd>
+                  {summary.excludedTimedCount > 0 && (
+                    <p className="results-summary-note">
+                      Без самых долгих работ ({summary.excludedTimedCount} из{" "}
+                      {summary.timedCount})
+                    </p>
+                  )}
+                </div>
               </dl>
               {results.length === 0 ? (
                 <Empty
@@ -1408,6 +1423,7 @@ function Student({ token }: { token: string }) {
     [storageWarning, setStorageWarning] = useState(false),
     [recoveryFailed, setRecoveryFailed] = useState(false);
   const questionRef = useRef<HTMLElement>(null);
+  const timingRef = useRef<ReturnType<typeof trackAttemptTime> | null>(null);
   const missing =
     draft && test ? missingAnswers(test.exercises, draft.answers) : [];
   function returnToMissing(position = missing[0]?.position) {
@@ -1468,6 +1484,7 @@ function Student({ token }: { token: string }) {
             try {
               localStorage.setItem(resultKey, p.id);
               localStorage.removeItem(storageKey);
+              localStorage.removeItem(attemptTimeKey(p.id));
             } catch {
               setStorageWarning(true);
             }
@@ -1486,6 +1503,7 @@ function Student({ token }: { token: string }) {
           try {
             localStorage.removeItem(storageKey);
             localStorage.removeItem(resultKey);
+            localStorage.removeItem(attemptTimeKey(saved.id));
           } catch {
             setStorageWarning(true);
           }
@@ -1509,6 +1527,18 @@ function Student({ token }: { token: string }) {
       setStorageWarning(true);
     }
   }, [draft]);
+  const activeAttemptId = !loading && !result ? draft?.id : undefined;
+  useEffect(() => {
+    if (!activeAttemptId) return;
+    const timing = trackAttemptTime(activeAttemptId, () =>
+      setStorageWarning(true),
+    );
+    timingRef.current = timing;
+    return () => {
+      timing.dispose();
+      timingRef.current = null;
+    };
+  }, [activeAttemptId]);
   useEffect(() => {
     if (result) window.scrollTo(0, 0);
   }, [result?.id]);
@@ -1536,14 +1566,17 @@ function Student({ token }: { token: string }) {
   }
   async function submit() {
     if (!draft || !checkComplete()) return;
+    const timing = timingRef.current;
+    const activeSeconds = timing?.suspend() ?? 0;
     setConfirm(false);
     setBusy(true);
     setError("");
     try {
       const r = await submitWithRetry(() =>
-        rpc<Attempt>("submit_attempt", {
+        rpc<Attempt>("submit_timed_attempt", {
           attemptId: draft.id,
           answers: draft.answers,
+          activeSeconds,
         }),
       );
       setResult(r);
@@ -1551,10 +1584,12 @@ function Student({ token }: { token: string }) {
       try {
         localStorage.setItem(resultKey, r.id);
         localStorage.removeItem(storageKey);
+        localStorage.removeItem(attemptTimeKey(r.id));
       } catch {
         setStorageWarning(true);
       }
     } catch (e) {
+      timing?.resume();
       setError(submissionErrorText(e));
     } finally {
       setBusy(false);

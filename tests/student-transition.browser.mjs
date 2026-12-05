@@ -61,7 +61,7 @@ try {
       let loseSavedResponse = width === 390;
       await context.route("**/api/rpc", async (route) => {
         if (
-          route.request().postDataJSON().action === "submit_attempt" &&
+          route.request().postDataJSON().action === "submit_timed_attempt" &&
           failedSubmissionsRemaining > 0
         ) {
           failedSubmissionsRemaining--;
@@ -73,7 +73,7 @@ try {
           headers: { origin: new URL(apiUrl).origin },
         });
         if (
-          route.request().postDataJSON().action === "submit_attempt" &&
+          route.request().postDataJSON().action === "submit_timed_attempt" &&
           loseSavedResponse
         ) {
           loseSavedResponse = false;
@@ -102,6 +102,41 @@ try {
         .getByRole("button", { name: "Начать тест", exact: true })
         .click();
       await page.locator(".question-card").waitFor();
+      const checkTiming =
+        test.id === "oge-group-synthetic" && [1366, 390].includes(width);
+      if (checkTiming) {
+        const cdp = await context.newCDPSession(page);
+        await cdp.send("Emulation.setFocusEmulationEnabled", {
+          enabled: false,
+        });
+        const savedTime = () =>
+          page.evaluate(() => {
+            const entry = Object.keys(localStorage).find((key) =>
+              key.startsWith("rns-attempt-time:"),
+            );
+            return Number(entry && localStorage.getItem(entry));
+          });
+        await page.waitForFunction(
+          () => document.hasFocus() && !document.hidden,
+        );
+        await new Promise((resolve) => setTimeout(resolve, 1_100));
+        const otherTab = await context.newPage();
+        await otherTab.bringToFront();
+        await page.waitForFunction(() => !document.hasFocus());
+        const beforePause = await savedTime();
+        assert.ok(beforePause >= 1_000);
+        await new Promise((resolve) => setTimeout(resolve, 2_100));
+        assert.equal(await savedTime(), beforePause);
+        await page.bringToFront();
+        await page.waitForFunction(
+          () => document.hasFocus() && !document.hidden,
+        );
+        await otherTab.close();
+        await page.reload();
+        await page.locator(".question-card").waitFor();
+        assert.ok((await savedTime()) >= beforePause);
+        await cdp.detach();
+      }
       for (let i = 0; i < test.exercises.length; i++) {
         await page.locator(".question-tabs button").nth(i).click();
         if (test.exercises[i].type === "group") {
@@ -203,6 +238,13 @@ try {
       assert.equal(savedAttempts.length, 1);
       assert.equal(savedAttempts[0].status, "submitted");
       assert.equal(savedAttempts[0].correct, savedAttempts[0].total);
+      assert.ok(Number.isInteger(savedAttempts[0].activeSeconds));
+      if (checkTiming) {
+        const { startedAt, submittedAt, activeSeconds } = savedAttempts[0];
+        const elapsed =
+          (Date.parse(submittedAt) - Date.parse(startedAt)) / 1000;
+        assert.ok(activeSeconds >= 1 && elapsed - activeSeconds >= 2);
+      }
       assert.ok(
         await page.evaluate(
           () => document.documentElement.scrollWidth <= innerWidth,

@@ -85,6 +85,60 @@ test("duration excludes name entry, survives recovery and is frozen on retry", (
     null,
   );
 });
+test("active time is bounded by elapsed time and frozen on resubmission", (ctx) => {
+  ctx.mock.timers.enable({
+    apis: ["Date"],
+    now: new Date("2026-10-10T10:00:00Z"),
+  });
+  const { s, test, p } = setup();
+  ctx.mock.timers.tick(130_000);
+  const args = { attemptId: p.id, answers: filledAnswers(test) };
+  for (const activeSeconds of [undefined, -1, 0.5, "15"]) {
+    assert.throws(
+      () =>
+        execute(s, "submit_timed_attempt", { ...args, activeSeconds }, student),
+      /Некорректное время/,
+    );
+  }
+  const timed = execute(
+    s,
+    "submit_timed_attempt",
+    { ...args, activeSeconds: 15 },
+    student,
+  );
+  assert.equal(timed.durationSeconds, 15);
+  assert.deepEqual(
+    execute(s, "submit_timed_attempt", { ...args, activeSeconds: 99 }, student),
+    timed,
+  );
+  assert.deepEqual(
+    execute(s, "get_attempt", { attemptId: p.id }, student),
+    timed,
+  );
+  assert.equal(
+    execute(s, "teacher_overview", {}, teacher).results[0].durationSeconds,
+    15,
+  );
+
+  for (const [activeSeconds, expected] of [
+    [60, 2],
+    [0, 0],
+  ]) {
+    const { s, test, p } = setup();
+    ctx.mock.timers.tick(2_000);
+    const result = execute(
+      s,
+      "submit_timed_attempt",
+      {
+        attemptId: p.id,
+        answers: filledAnswers(test),
+        activeSeconds,
+      },
+      student,
+    );
+    assert.equal(result.durationSeconds, expected);
+  }
+});
 function setup() {
   const s = initialState();
   const test = s.tests[0];
